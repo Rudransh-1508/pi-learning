@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pi Glossary</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<main>
+<p class="kicker">Reference</p>
+<h1>Glossary</h1>
+<p class="subtitle">Terms as pi uses them. Every lesson uses these words with these meanings.</p>
+
+<div class="table-wrap"><table>
+<tr><th>Term</th><th>Meaning in pi</th></tr>
+<tr><td>Harness</td><td>Everything around the model that turns it into an agent: loop, tools, context assembly, persistence, UI.</td></tr>
+<tr><td>Message</td><td>The LLM-level unit (pi-ai): <code>system</code>, <code>user</code>, <code>assistant</code>, or <code>toolResult</code>.</td></tr>
+<tr><td>AgentMessage</td><td>A Message <em>or</em> an app-defined message (e.g. <code>bashExecution</code>, <code>compactionSummary</code>). Lives in the transcript; converted to Message before each model call.</td></tr>
+<tr><td>Content block</td><td>One piece of a message: <code>text</code>, <code>thinking</code>, <code>image</code>, or <code>toolCall</code>.</td></tr>
+<tr><td>Transcript</td><td>The ordered list of messages the model sees. In pi, system prompt and tool declarations are system messages inside it.</td></tr>
+<tr><td>Wire API</td><td>A vendor protocol (e.g. <code>anthropic-messages</code>, <code>openai-responses</code>). Field <code>Model.api</code>.</td></tr>
+<tr><td>Provider</td><td>A vendor account/endpoint (e.g. <code>anthropic</code>, <code>openrouter</code>). Owns auth and a model list; uses one or more wire APIs.</td></tr>
+<tr><td>Turn</td><td>One assistant response plus the tool calls it made and their results.</td></tr>
+<tr><td>Run</td><td>One <code>prompt()</code> call: turns repeat until no tool calls or queued messages remain. Bracketed by agent_start/agent_end.</td></tr>
+<tr><td>Steering message</td><td>User input queued while the agent works; injected after the current turn.</td></tr>
+<tr><td>Follow-up message</td><td>User input queued to run only after the agent would otherwise stop.</td></tr>
+<tr><td>Session</td><td>Persistent record of a conversation as a JSONL tree of entries.</td></tr>
+<tr><td>Active branch</td><td>The path from the root to the current entry; it becomes the model context.</td></tr>
+<tr><td>Compaction</td><td>Replacing older context with a model-written summary when the window fills up.</td></tr>
+<tr><td>Extension</td><td>A TypeScript module loaded into the pi process that registers tools, commands, hooks, or UI.</td></tr>
+<tr><td>Mode</td><td>An I/O front end over AgentSession: interactive, print, json, rpc.</td></tr>
+</table></div>
+<p><a href="architecture-map.html">Architecture map</a></p>
+</main>
+</body>
+</html>

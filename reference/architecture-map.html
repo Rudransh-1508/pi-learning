@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pi Architecture Map</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<main class="wide">
+<p class="kicker">Reference</p>
+<h1>pi architecture map</h1>
+<p class="subtitle">Every part of the harness, bottom to top, with where its code lives. Pinned to commit <code>26293e74f</code> (2026-10-20). Links open that exact commit on GitHub; your checkout is at <code>~/pi/pi</code>.</p>
+
+<h2>The stack</h2>
+<p>Each package depends only on the packages below it (checked from each <code>package.json</code>). That one-way dependency rule is the main design idea to copy.</p>
+<div class="stack">
+	<div class="l4"><div class="name">modes: interactive (TUI) | print | json | rpc | SDK</div><div class="what">I/O only. Turn session events into pixels or JSON lines; turn keystrokes or stdin commands into session calls.</div></div>
+	<div class="l3"><div class="name">@earendil-works/pi-coding-agent &nbsp;(packages/coding-agent)</div><div class="what">The product. AgentSession, built-in tools, system prompt, sessions on disk, compaction, settings, extensions, skills.</div></div>
+	<div class="l2"><div class="name">@earendil-works/pi-agent-core &nbsp;(packages/agent)</div><div class="what">The loop. Call model, run tools, repeat. Emits events. No disk, no UI, no coding knowledge. About 2.5k lines.</div></div>
+	<div class="l1"><div class="name">@earendil-works/pi-ai &nbsp;(packages/ai)</div><div class="what">The provider layer. One message format and one stream protocol over ~40 providers and 10 wire APIs.</div></div>
+</div>
+<p>Side packages: <code>pi-tui</code> (terminal UI library, no pi deps), <code>pi-codemode</code> (QuickJS sandbox for model-written JS), <code>pi-mcp</code> (standalone MCP client), <code>pi-telemetry</code> (span contracts). Experimental and <em>not</em> used by the CLI: <code>pi-durable</code> + <code>chord</code> + <code>pi-env</code> (a separate crash-safe harness design), <code>evals</code>.</p>
+
+<hr>
+
+<h2>Layer 1 - pi-ai: talking to models</h2>
+<div class="table-wrap"><table>
+<tr><th>Part</th><th>What it does</th><th>Code</th></tr>
+<tr><td>Message model</td><td><code>SystemMessage | UserMessage | AssistantMessage | ToolResultMessage</code>. Content blocks: text, thinking, image, toolCall. The lingua franca of the whole repo.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/types.ts#L546-L644">ai/src/types.ts:546-644</a></td></tr>
+<tr><td>Stream event protocol</td><td><code>AssistantMessageEvent</code>: start, text_/thinking_/toolcall_ start|delta|end, then done or error.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/types.ts#L806-L822">ai/src/types.ts:806-822</a></td></tr>
+<tr><td>Model / Tool / Context</td><td><code>Model</code> = catalog entry (api, provider, baseUrl, cost, contextWindow). <code>Tool</code> = name + description + TypeBox schema. <code>Context</code> = systemPrompt + messages + tools.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/types.ts#L754-L775">ai/src/types.ts:754-775</a>, <a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/types.ts#L839-L872">:839-872</a></td></tr>
+<tr><td>EventStream</td><td>Push-based async iterable with a <code>result()</code> promise. Used for both model streams and agent streams.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/utils/event-stream.ts#L26-L91">ai/src/utils/event-stream.ts:26-91</a></td></tr>
+<tr><td>normalizeContext</td><td>Folds systemPrompt + tools into a leading system message. Only producer of the branded <code>TranscriptContext</code>.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/utils/transcript.ts#L30-L34">ai/src/utils/transcript.ts:30</a></td></tr>
+<tr><td>Models collection</td><td>Registry of providers. <code>stream()</code> = normalize, resolve auth, dispatch to provider.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/models.ts#L885-L924">ai/src/models.ts:885-924</a></td></tr>
+<tr><td>Provider</td><td><code>createProvider()</code> bundles id, auth methods, model list, and an API implementation.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/models.ts#L1061">ai/src/models.ts:1061</a>; example <a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/providers/anthropic.ts">providers/anthropic.ts</a></td></tr>
+<tr><td>API adapters</td><td>One file per wire protocol. Converts pi messages to the vendor request, parses the vendor SSE into pi events. Lazy-loaded via <code>lazyApi()</code>.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/api/anthropic-messages.ts#L575">api/anthropic-messages.ts:575</a>, <a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/api/lazy.ts">api/lazy.ts</a></td></tr>
+<tr><td>Auth</td><td>API keys, env vars, OAuth subscriptions, credential store.</td><td><code>ai/src/auth/</code></td></tr>
+<tr><td>Tool arg validation</td><td>Validates a tool call's JSON against the tool's schema.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/utils/validation.ts#L317">ai/src/utils/validation.ts:317</a></td></tr>
+<tr><td>Faux provider</td><td>Scripted fake model for tests. Copy this idea.</td><td><code>ai/src/providers/faux.ts</code></td></tr>
+</table></div>
+
+<h2>Layer 2 - pi-agent-core: the loop</h2>
+<div class="table-wrap"><table>
+<tr><th>Part</th><th>What it does</th><th>Code</th></tr>
+<tr><td>AgentMessage</td><td><code>Message</code> plus app-defined roles, added by TS declaration merging into <code>CustomAgentMessages</code>.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/agent/src/types.ts#L365-L374">agent/src/types.ts:365-374</a></td></tr>
+<tr><td>AgentTool</td><td><code>Tool</code> + label + <code>execute(id, params, signal, onUpdate)</code> + optional executionMode.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/agent/src/types.ts#L466-L499">agent/src/types.ts:466-499</a></td></tr>
+<tr><td>AgentEvent</td><td>agent_start/end, turn_start/end, message_start/update/end, tool_execution_start/update/end.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/agent/src/types.ts#L516-L539">agent/src/types.ts:516-539</a></td></tr>
+<tr><td>AgentLoopConfig</td><td>All hook points: convertToLlm, transformContext, prepareRequest, finishTurn, beforeToolCall, afterToolCall, getSteeringMessages, getFollowUpMessages.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/agent/src/types.ts#L193-L342">agent/src/types.ts:193-342</a></td></tr>
+<tr><td>runLoop</td><td>The heart. Outer loop = follow-ups; inner loop = tool calls and steering.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/agent/src/agent-loop.ts#L163-L321">agent/src/agent-loop.ts:163-321</a></td></tr>
+<tr><td>streamAssistantResponse</td><td>transformContext, convertToLlm, call streamFn, re-emit deltas as message_update.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/agent/src/agent-loop.ts#L381-L469">agent-loop.ts:381-469</a></td></tr>
+<tr><td>Tool execution</td><td>Sequential or parallel; prepare (find, validate, beforeToolCall), execute, finalize (afterToolCall). Results stay in source order.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/agent/src/agent-loop.ts#L508-L910">agent-loop.ts:508-910</a></td></tr>
+<tr><td>Agent class</td><td>Stateful wrapper: owns transcript, steering/follow-up queues, abort controller, listeners.</td><td><a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/agent/src/agent.ts#L188">agent/src/agent.ts:188</a></td></tr>
+</table></div>
+
+<h2>Layer 3 - pi-coding-agent: the product</h2>
+<div class="table-wrap"><table>
+<tr><th>Part</th><th>What it does</th><th>Code (packages/coding-agent/src/...)</th></tr>
+<tr><td>Entry</td><td><code>cli.ts</code> calls <code>main()</code>: parse args, resolve trust, create session manager, pick a mode.</td><td><code>cli.ts</code>, <code>main.ts:574</code>, <code>cli/args.ts</code></td></tr>
+<tr><td>AgentSession</td><td>The glue shared by every mode. Wraps Agent; persists events to the session; model and thinking changes; compaction; bash; branching.</td><td><code>core/agent-session.ts:379</code> (4.4k lines)</td></tr>
+<tr><td>Runtime / services / SDK</td><td>Builds an AgentSession with all dependencies; public in-process API.</td><td><code>core/agent-session-runtime.ts</code>, <code>core/agent-session-services.ts</code>, <code>core/sdk.ts</code></td></tr>
+<tr><td>App message roles</td><td>bashExecution, custom, branchSummary, compactionSummary; <code>convertToLlm</code> turns them into user messages.</td><td><code>core/messages.ts:69-77</code>, <code>:148</code></td></tr>
+<tr><td>Built-in tools</td><td>read, write, edit, bash (plus grep, find, ls, powershell). Output truncation and file mutation queue.</td><td><code>core/tools/</code></td></tr>
+<tr><td>System prompt</td><td>Named sections built from base instructions, tools, context files (AGENTS.md), skills.</td><td><code>core/system-prompt.ts:128</code></td></tr>
+<tr><td>Sessions</td><td>JSONL file of entries forming a tree (id + parentId). Active branch becomes model context.</td><td><code>core/session-manager.ts:987</code>, <code>buildSessionContext :576</code></td></tr>
+<tr><td>Compaction</td><td>When context nears the window, summarize old turns into a compactionSummary entry.</td><td><code>core/compaction/compaction.ts</code>, <code>branch-summarization.ts</code></td></tr>
+<tr><td>Models &amp; auth</td><td>Model resolution, provider composition, stored credentials.</td><td><code>core/model-runtime.ts</code>, <code>model-resolver.ts</code>, <code>provider-composer.ts</code>, <code>auth-storage.ts</code></td></tr>
+<tr><td>Settings</td><td>Global + project settings with a schema.</td><td><code>core/settings-manager.ts</code>, <code>settings-schema.ts</code></td></tr>
+<tr><td>Resources</td><td>Discovers skills, prompt templates, themes, context files, packages.</td><td><code>core/resource-loader.ts</code>, <code>skills.ts</code>, <code>prompt-templates.ts</code>, <code>package-manager.ts</code></td></tr>
+<tr><td>Extensions</td><td>TS modules loaded in-process (jiti). Register tools, commands, hooks, renderers, providers.</td><td><code>core/extensions/loader.ts</code>, <code>runner.ts:364</code>, <code>types.ts</code></td></tr>
+<tr><td>Bundled extensions</td><td>Optional MCP, codemode, tool-search, llama.cpp.</td><td><code>extensions/</code></td></tr>
+<tr><td>Trust</td><td>Decides whether project-local settings and resources load.</td><td><code>core/trust-manager.ts</code>, <code>cli/project-trust.ts</code></td></tr>
+</table></div>
+
+<h2>Layer 4 - modes and UI</h2>
+<div class="table-wrap"><table>
+<tr><th>Mode</th><th>What it does</th><th>Code (packages/coding-agent/src/...)</th></tr>
+<tr><td>Interactive</td><td>Full TUI chat: editor, tool renderers, selectors, slash commands.</td><td><code>modes/interactive/interactive-mode.ts</code> (7.1k lines), <code>components/</code></td></tr>
+<tr><td>Print / JSON</td><td>One prompt in, final text or JSONL event stream out.</td><td><code>modes/print-mode.ts</code>, <code>json-event.ts</code></td></tr>
+<tr><td>RPC</td><td>JSONL commands on stdin, events on stdout. Lets any language drive pi.</td><td><code>modes/rpc/</code></td></tr>
+<tr><td>pi-tui</td><td>Retained-mode terminal UI with differential rendering.</td><td><code>packages/tui/src/tui.ts</code></td></tr>
+</table></div>
+
+<hr>
+<h2 id="path">Course path</h2>
+<p>Bottom-up. Each line is one short lesson.</p>
+<ol>
+	<li><a href="../lessons/0001-the-layer-cake.html">The layer cake and the shared message language</a></li>
+	<li>pi-ai: one stream protocol over many providers (EventStream, lazyStream, an adapter)</li>
+	<li>pi-agent-core: the loop, line by line (runLoop)</li>
+	<li>Tools: AgentTool, validation, before/after hooks, parallel execution</li>
+	<li>The Agent class: state, steering vs follow-up queues, abort</li>
+	<li>AgentSession: how the product wraps the loop</li>
+	<li>The four built-in tools and output truncation</li>
+	<li>System prompt and context: AGENTS.md, skills, templates</li>
+	<li>Sessions as JSONL trees: branching and rebuilding context</li>
+	<li>Compaction</li>
+	<li>Extensions: the plugin surface</li>
+	<li>Modes, RPC, SDK and pi-tui</li>
+	<li>Capstone: build your own minimal harness with pi's patterns</li>
+</ol>
+<p>Related: <a href="glossary.html">Glossary</a></p>
+</main>
+</body>
+</html>

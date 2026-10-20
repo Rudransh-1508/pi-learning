@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Layer Cake</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<main>
+<nav class="course"><span>Lesson 1 of 13</span><span><a href="../reference/architecture-map.html">Architecture map</a> · <a href="../reference/glossary.html">Glossary</a></span></nav>
+<p class="kicker">Ground floor</p>
+<h1>The layer cake and the shared message language</h1>
+<p class="subtitle">By the end you can take any job in a harness and say which pi layer owns it, and you can read a pi transcript.</p>
+
+<h2>The problem</h2>
+<p>A harness does four different jobs: talk to a model, loop over tool calls, act like a coding product (files, sessions, prompts), and show it all to a person. If they are mixed together, you can't swap any one of them out.</p>
+<p>Trace one request. You type <em>"read config.json"</em>:</p>
+<ol>
+	<li>Something sends your text to Claude or GPT and turns the vendor's streaming bytes into a usable shape.</li>
+	<li>Something notices the reply contains a <code>read</code> tool call, runs it, appends the result, and calls the model again.</li>
+	<li>Something knows <code>read</code> means "read a file from disk", saves every message to a session file, and wrote the system prompt.</li>
+	<li>Something draws the streaming text and the tool box in your terminal.</li>
+</ol>
+<p>pi gives each job its own package. Each package imports only from the packages below it:</p>
+
+<div class="stack">
+	<div class="l4"><div class="name">4 · modes (interactive TUI, print, json, rpc, SDK)</div><div class="what">Job 4: I/O. packages/coding-agent/src/modes + packages/tui</div></div>
+	<div class="l3"><div class="name">3 · pi-coding-agent</div><div class="what">Job 3: the product. Tools, sessions, prompts, extensions.</div></div>
+	<div class="l2"><div class="name">2 · pi-agent-core</div><div class="what">Job 2: the loop. ~2.5k lines, no disk, no UI.</div></div>
+	<div class="l1"><div class="name">1 · pi-ai</div><div class="what">Job 1: one format over ~40 providers.</div></div>
+</div>
+
+<p>This is the author's stated design (<a href="https://mariozechner.at/posts/2025-11-30-pi-coding-agent/">Zechner, 2025</a>), and you can check it in the code. <code>packages/agent/package.json</code> depends only on <code>pi-ai</code>, and <code>pi-ai</code> depends only on <code>pi-telemetry</code>. So the loop cannot touch the disk or the terminal even by accident. It only <em>emits events</em>, and higher layers decide what to do with them.</p>
+
+<div class="note"><b>Contrast with Claude Code:</b> you only ever see Claude Code as one product. In pi you could take layer 2 alone and build a Slack bot, a web app, or your own harness on it. The <a href="https://github.com/earendil-works/pi/blob/main/packages/agent/README.md">agent-core README</a> shows exactly that in 20 lines.</div>
+
+<h2>The ground floor: one message language</h2>
+<p>Every layer passes around the same few types, all defined in <code>pi-ai</code>. Learn these and the rest of the repo becomes readable.</p>
+
+<span class="src">packages/ai/src/types.ts:564-601 (trimmed)</span>
+<pre>export interface UserMessage {
+	role: "user";
+	content: string | (TextContent | ImageContent)[];
+	timestamp: number;
+}
+
+export interface AssistantMessage {
+	role: "assistant";
+	content: (TextContent | ThinkingContent | ToolCall)[];
+	api: Api;            // which wire protocol produced it
+	provider: ProviderId;
+	model: string;
+	usage: Usage;        // tokens + cost
+	stopReason: StopReason; // "stop" | "toolUse" | "length" | "error" | "aborted" ...
+	errorMessage?: string;
+	timestamp: number;
+}</pre>
+
+<span class="src">packages/ai/src/types.ts:436-449, 625-642 (trimmed)</span>
+<pre>export interface ToolCall {
+	type: "toolCall";
+	id: string;
+	name: string;
+	arguments: JsonObject;
+}
+
+// ToolResultMessage
+{
+	role: "toolResult";
+	toolCallId: string;   // links back to ToolCall.id
+	toolName: string;
+	content: (TextContent | ImageContent)[];
+	details?: ...;        // structured data for the UI, NOT sent to the model
+	isError: boolean;
+	timestamp: number;
+}</pre>
+
+<div class="ts"><b>TypeScript note: discriminated union.</b> <code>Message = SystemMessage | UserMessage | AssistantMessage | ToolResultMessage</code> (<a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/types.ts#L644">types.ts:644</a>). Each member has a literal <code>role</code> field. After <code>switch (m.role)</code> or <code>if (m.role === "assistant")</code>, TypeScript narrows <code>m</code> to that one member, so <code>m.usage</code> type-checks. You will see this pattern everywhere.</div>
+
+<p>So "read config.json" becomes this transcript, with errors and error handling left out:</p>
+<pre>[ { role: "system",    content: "You are pi...", toolsAdded: [read, write, edit, bash] },
+  { role: "user",      content: "read config.json" },
+  { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read",
+                                   arguments: { path: "config.json" } }],
+                       stopReason: "toolUse" },
+  { role: "toolResult", toolCallId: "t1", toolName: "read",
+                       content: [{ type: "text", text: "{ \"port\": 8080 }" }], isError: false },
+  { role: "assistant", content: [{ type: "text", text: "It sets port 8080." }],
+                       stopReason: "stop" } ]</pre>
+
+<h3>Twist 1: the system prompt and tools live inside the transcript</h3>
+<p>Most SDKs put <code>system</code> and <code>tools</code> in separate request fields. In pi they are the <em>first system message</em>. Later system messages can add or remove tools partway through the conversation (<code>toolsAdded</code> / <code>toolsRemoved</code>, <a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/types.ts#L536-L562">types.ts:536-562</a>). Callers may still pass the convenient form. One function folds it in:</p>
+<span class="src">packages/ai/src/utils/transcript.ts:30</span>
+<pre>export function normalizeContext(context: Context): TranscriptContext {
+	const initialMessage = createInitialSystemMessage(context.systemPrompt, context.tools);
+	const messages = initialMessage ? [initialMessage, ...context.messages] : context.messages;
+	return { messages } as TranscriptContext;
+}</pre>
+<p><b>Why it matters:</b> the transcript is the whole state of the conversation. You can serialize it, replay it, or hand it to a different model, and you get the same prompt and the same tool set back. Adapters for vendors that don't support mid-conversation system messages rebuild the first message from the replayed state.</p>
+<div class="ts"><b>TypeScript note: branded type.</b> <code>TranscriptContext</code> has a <code>readonly [transcriptContextBrand]: true</code> field (<a href="https://github.com/earendil-works/pi/blob/26293e74f664c2cfb731b22a653cccf852830e00/packages/ai/src/types.ts#L777-L788">types.ts:777-788</a>). That field never exists at runtime. It only means a plain object can't pass the type check, so provider code can only receive a context that went through <code>normalizeContext</code>.</div>
+
+<h3>Twist 2: the transcript can hold more than LLM messages</h3>
+<p>The product needs entries the model never sees in their raw form: the output of a <code>!ls</code> you ran yourself, a compaction summary, an extension's custom note. Layer 2 allows this through <code>AgentMessage</code>:</p>
+<span class="src">packages/agent/src/types.ts:365-374</span>
+<pre>export interface CustomAgentMessages {
+	// Empty by default - apps extend via declaration merging
+}
+export type AgentMessage = Message | CustomAgentMessages[keyof CustomAgentMessages];</pre>
+<p>Layer 3 adds its own roles:</p>
+<span class="src">packages/coding-agent/src/core/messages.ts:69-77</span>
+<pre>declare module "@earendil-works/pi-agent-core" {
+	interface CustomAgentMessages {
+		bashExecution: BashExecutionMessage;
+		custom: CustomMessage;
+		branchSummary: BranchSummaryMessage;
+		compactionSummary: CompactionSummaryMessage;
+	}
+}</pre>
+<div class="ts"><b>TypeScript note: declaration merging.</b> If two <code>interface</code> declarations have the same name in the same module scope, TS merges them into one. <code>declare module "pkg"</code> reopens another package's scope, so layer 3 can grow layer 2's type without layer 2 knowing layer 3 exists. The dependency arrow still points down.</div>
+<p>Just before each model call, the agent loop calls <code>convertToLlm</code>, which maps custom roles to plain user messages:</p>
+<span class="src">packages/coding-agent/src/core/messages.ts:148-188 (trimmed)</span>
+<pre>export function convertToLlm(messages: AgentMessage[]): Message[] {
+	return messages.map((m) => {
+		switch (m.role) {
+			case "bashExecution":
+				if (m.excludeFromContext) return undefined;   // "!!" prefix
+				return { role: "user", content: [{ type: "text", text: bashExecutionToText(m) }], ... };
+			case "compactionSummary":
+				return { role: "user", content: [{ type: "text",
+					text: COMPACTION_SUMMARY_PREFIX + m.summary + COMPACTION_SUMMARY_SUFFIX }], ... };
+			case "system": case "user": case "assistant": case "toolResult":
+				return m;   // already LLM-native
+			...</pre>
+<p>The full flow, from the <a href="https://github.com/earendil-works/pi/blob/main/packages/agent/README.md#message-flow">agent-core README</a>:</p>
+<pre>AgentMessage[] → transformContext() → AgentMessage[] → convertToLlm() → Message[] → normalizeContext() → provider</pre>
+
+<div class="win"><b>For your own harness:</b> (1) Define one message type and make every vendor adapter speak it. (2) Keep the loop free of I/O, so it only emits events. (3) Let the transcript hold app-only entries, and convert them once at the model boundary. Without (3), UI-only data either leaks into the prompt or needs its own store that drifts out of sync with the transcript.</div>
+
+<h2>Practice: retrieval</h2>
+<p>Answer from memory, without scrolling up.</p>
+<div class="quiz" data-quiz="quiz1"></div>
+<script>
+window.quiz1 = [
+	{
+		q: "Your harness must write each finished message to a JSONL file. Following pi's layering, which package owns that?",
+		options: ["pi-ai, the provider layer", "pi-agent-core, the loop layer", "pi-coding-agent, the product layer", "pi-tui, the rendering layer"],
+		answer: 2,
+		why: "Persistence lives in layer 3 (<code>SessionManager</code>, core/session-manager.ts:987). pi-agent-core has no disk access by design. It emits <code>message_end</code> events, and <code>AgentSession</code> subscribes to them and persists.",
+	},
+	{
+		q: "A model streams a tool call. What does pi-ai hand back to its caller?",
+		options: ["The raw vendor SSE chunks", "Normalized toolcall_start, delta, end events", "A finished ToolResultMessage from pi-ai", "The executed tool's final output"],
+		answer: 1,
+		why: "Adapters parse vendor SSE and push <code>AssistantMessageEvent</code>s (e.g. api/anthropic-messages.ts:575 onward). pi-ai never runs tools. Running tools is the loop's job in layer 2.",
+	},
+	{
+		q: "Where is the system prompt when a request reaches a provider adapter?",
+		options: ["In a separate systemPrompt request field", "In environment variables read at startup", "Prefixed onto each user message text", "As the transcript's leading system message"],
+		answer: 3,
+		why: "<code>normalizeContext</code> (utils/transcript.ts:30) folds <code>systemPrompt</code> and <code>tools</code> into the leading <code>SystemMessage</code>. The branded <code>TranscriptContext</code> type makes sure adapters only get the normalized form.",
+	},
+	{
+		q: "A bashExecution message (you ran !ls) is in the transcript. What happens to it before the model call?",
+		options: ["convertToLlm turns it into a user message", "Adapters send it with its custom role", "pi-ai drops it because it is unknown", "It is resent as a bash toolResult"],
+		answer: 0,
+		why: "<code>convertToLlm</code> (core/messages.ts:148) rewrites custom roles as <code>user</code> messages, or drops them when <code>excludeFromContext</code> is set (the <code>!!</code> prefix). Models only understand system, user, assistant and toolResult.",
+	},
+	{
+		q: "Why does AgentMessage exist instead of using Message everywhere?",
+		options: ["Providers require extra fields on every message", "Apps need non-LLM entries in one transcript", "TypeScript cannot type a plain Message union", "It stores the API key per message"],
+		answer: 1,
+		why: "UI and persistence entries (bash output, summaries, extension notes) live in the same ordered transcript as LLM messages. Declaration merging keeps them type-safe, and conversion happens once, at the model boundary.",
+	},
+];
+</script>
+<script src="../assets/quiz.js"></script>
+
+<h2>Read next</h2>
+<p><b>Primary source:</b> <a href="https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/how-pi-works.md">How Pi Works</a> (in your checkout at <code>~/pi/pi/packages/coding-agent/docs/how-pi-works.md</code>). It is one page and covers every layer you will study. For the reasons behind the design, read <a href="https://mariozechner.at/posts/2025-11-30-pi-coding-agent/">Mario Zechner's design write-up</a>.</p>
+<p>Then open <code>packages/ai/src/types.ts</code> and read lines 408-644 yourself. They are the whole message model.</p>
+
+<div class="ask">Stuck on anything? Ask me. For example: "why put tools in system messages instead of a request field?" or "show me a real session file". I'm your teacher for this course, and follow-up questions are the fastest way through it.</div>
+
+<nav class="course"><span>Next: Lesson 2 - pi-ai: one stream protocol over many providers</span><span><a href="../reference/architecture-map.html#path">Course path</a></span></nav>
+</main>
+</body>
+</html>
